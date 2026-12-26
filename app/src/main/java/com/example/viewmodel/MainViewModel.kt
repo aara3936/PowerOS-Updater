@@ -1,292 +1,428 @@
 package com.example.viewmodel
 
 import android.content.Context
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.core.dispatcher.DefaultDispatcherProvider
 import com.example.core.dispatcher.DispatcherProvider
 import com.example.core.engine.OtaEngine
-import com.example.core.model.AppEngineEvent
 import com.example.core.model.AppEngineState
 import com.example.core.model.DialogType
 import com.example.core.model.ReleaseChannel
 import com.example.core.model.SystemUpdateStatus
+import com.example.core.model.UpdateRelease
 import com.example.core.persistence.OtaStateStore
 import com.example.core.repository.SystemCoreRepository
 import com.example.core.service.OtaDownloadService
+import com.example.core.worker.OtaCheckWorker
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.File
 
-/**
- * MainViewModel manages the state lifecycle and orchestrates coroutines.
- * Completely detached from View/Activity context to guarantee zero memory leaks.
- * Retains state across configuration changes (rotation, theme switch) and lifecycle events.
- */
 class MainViewModel(
     private val repository: SystemCoreRepository = SystemCoreRepository(DefaultDispatcherProvider()),
     private val dispatchers: DispatcherProvider = DefaultDispatcherProvider()
 ) : ViewModel() {
 
+    companion object {
+        private const val TAG = "[OTA_CRITICAL_LOG]"
+    }
+
     private val _uiState = MutableStateFlow(AppEngineState())
     val uiState: StateFlow<AppEngineState> = _uiState.asStateFlow()
 
-    private val _events = MutableSharedFlow<AppEngineEvent>(extraBufferCapacity = 16)
-    val events: SharedFlow<AppEngineEvent> = _events.asSharedFlow()
-
-    private val _userFeedback = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    private val _userFeedback = MutableSharedFlow<String>(extraBufferCapacity = 10)
     val userFeedback: SharedFlow<String> = _userFeedback.asSharedFlow()
 
+    private var realtimePollingJob: Job? = null
+    private var isCheckingInProgress = false
+
     init {
-        initializeEngineCore()
-        observeOtaEngine()
+        initializeCoreEngine()
+        observeOtaEngineFlows()
     }
 
-    private fun observeOtaEngine() {
+    private fun initializeCoreEngine() {
         viewModelScope.launch(dispatchers.main) {
-            launch {
-                OtaEngine.statusFlow.collectLatest { status ->
-                    val currentRelease = _uiState.value.latestRelease
-                    val resolvedStatus = if (status == SystemUpdateStatus.UP_TO_DATE &&
-                        currentRelease != null &&
-                        repository.isUpdateAvailable(currentRelease, _uiState.value.versionCode)
-                    ) {
-                        // Preserve ACTIVE update state; do not let default engine idle override active update
-                        if (_uiState.value.downloadedFilePath != null && _uiState.value.downloadProgress == 100) {
-                            SystemUpdateStatus.READY_TO_INSTALL
-                        } else if (_uiState.value.updateStatus == SystemUpdateStatus.DOWNLOADING) {
-                            SystemUpdateStatus.DOWNLOADING
-                        } else {
-                            SystemUpdateStatus.UPDATE_AVAILABLE
-                        }
-                    } else {
-                        status
-                    }
+            val initialState = repository.loadInitialCoreState()
+            _uiState.value = initialState
+        }
+    }
 
-                    _uiState.value = _uiState.value.copy(updateStatus = resolvedStatus)
-                    _events.tryEmit(AppEngineEvent.UpdateStatusChanged(resolvedStatus))
+    private fun observeOtaEngineFlows() {
+        viewModelScope.launch(dispatchers.main) {
+            OtaEngine.statusFlow.collect { status ->
+                val current = _uiState.value
+                _uiState.value = current.copy(updateStatus = status)
+            }
+        }
+
+        viewModelScope.launch(dispatchers.main) {
+            OtaEngine.downloadProgressFlow.collect { progress ->
+                _uiState.value = _uiState.value.copy(downloadProgress = progress)
+            }
+        }
+
+        viewModelScope.launch(dispatchers.main) {
+            OtaEngine.downloadMetricsFlow.collect { (speed, eta) ->
+                _uiState.value = _uiState.value.copy(
+                    downloadSpeedText = speed,
+                    downloadEtaText = eta
+                )
+            }
+        }
+
+        viewModelScope.launch(dispatchers.main) {
+            OtaEngine.isDownloadResumingFlow.collect { isResuming ->
+                _uiState.value = _uiState.value.copy(isDownloadResuming = isResuming)
+            }
+        }
+
+        viewModelScope.launch(dispatchers.main) {
+            OtaEngine.latestReleaseFlow.collect { release ->
+                if (release != null && release.isValid) {
+                    val current = _uiState.value
+                    _uiState.value = current.copy(latestRelease = release)
                 }
             }
-            launch {
-                OtaEngine.currentChannelFlow.collectLatest { channel ->
-                    _uiState.value = _uiState.value.copy(currentChannel = channel)
-                    _events.tryEmit(AppEngineEvent.ChannelChanged(channel))
+        }
+
+        viewModelScope.launch(dispatchers.main) {
+            OtaEngine.allReleasesFlow.collect { list ->
+                val current = _uiState.value
+                val installable = list
+                    .filter { it.channel.equals(current.currentChannel.tag, ignoreCase = true) }
+                    .filter { it.versionCode > current.versionCode && !it.freeze }
+                    .sortedByDescending { it.versionCode }
+                _uiState.value = current.copy(
+                    allReleases = list,
+                    installableReleases = installable
+                )
+            }
+        }
+
+        viewModelScope.launch(dispatchers.main) {
+            OtaEngine.announcementFlow.collect { announcement ->
+                if (announcement != null) {
+                    _uiState.value = _uiState.value.copy(announcement = announcement)
                 }
             }
-            launch {
-                OtaEngine.announcementFlow.collectLatest { ann ->
-                    if (ann != null) {
-                        _uiState.value = _uiState.value.copy(announcement = ann)
-                    }
-                }
+        }
+
+        viewModelScope.launch(dispatchers.main) {
+            OtaEngine.diagnosticsFlow.collect { diag ->
+                _uiState.value = _uiState.value.copy(
+                    diagnostics = diag,
+                    lastCheckedMs = if (diag.checkedAtMs > 0L) diag.checkedAtMs else _uiState.value.lastCheckedMs,
+                    lastError = diag.lastError
+                )
             }
-            launch {
-                OtaEngine.latestReleaseFlow.collectLatest { release ->
-                    if (release != null) {
-                        val isNewer = repository.isUpdateAvailable(release, _uiState.value.versionCode)
-                        _uiState.value = _uiState.value.copy(
-                            latestRelease = release,
-                            updateStatus = if (isNewer && _uiState.value.updateStatus == SystemUpdateStatus.UP_TO_DATE) {
-                                SystemUpdateStatus.UPDATE_AVAILABLE
-                            } else {
-                                _uiState.value.updateStatus
-                            }
-                        )
-                    }
-                }
-            }
-            launch {
-                OtaEngine.downloadProgressFlow.collectLatest { progress ->
-                    _uiState.value = _uiState.value.copy(downloadProgress = progress)
-                }
-            }
-            launch {
-                OtaEngine.downloadedFileFlow.collectLatest { path ->
+        }
+
+        viewModelScope.launch(dispatchers.main) {
+            OtaEngine.downloadedFileFlow.collect { path ->
+                if (path != null) {
                     _uiState.value = _uiState.value.copy(downloadedFilePath = path)
-                    if (path != null) {
-                        _events.tryEmit(AppEngineEvent.UpdateDownloadCompleted(path))
-                    }
                 }
             }
-            launch {
-                OtaEngine.downloadSpeedFlow.collectLatest { speed ->
-                    _uiState.value = _uiState.value.copy(downloadSpeedText = speed)
-                    _events.tryEmit(AppEngineEvent.DownloadMetricsUpdated(speed, _uiState.value.downloadEtaText))
-                }
+        }
+
+        viewModelScope.launch(dispatchers.main) {
+            OtaEngine.userFeedbackFlow.collect { message ->
+                _userFeedback.tryEmit(message)
             }
-            launch {
-                OtaEngine.downloadEtaFlow.collectLatest { eta ->
-                    _uiState.value = _uiState.value.copy(downloadEtaText = eta)
-                    _events.tryEmit(AppEngineEvent.DownloadMetricsUpdated(_uiState.value.downloadSpeedText, eta))
-                }
-            }
-            launch {
-                OtaEngine.isResumingFlow.collectLatest { isResuming ->
-                    _uiState.value = _uiState.value.copy(isDownloadResuming = isResuming)
+        }
+    }
+
+    fun startRealtimePolling(context: Context) {
+        realtimePollingJob?.cancel()
+        realtimePollingJob = viewModelScope.launch(dispatchers.io) {
+            while (isActive) {
+                delay(30_000)
+                val current = _uiState.value
+                if (current.autoCheckEnabled && current.updateStatus != SystemUpdateStatus.DOWNLOADING) {
+                    performUpdateCheck(context.applicationContext, isBackground = true)
                 }
             }
         }
     }
 
-    /**
-     * Continuous periodic background synchronization loop.
-     * Guaranteed asynchronous execution on Dispatchers.IO.
-     */
-    fun startRealtimePolling(context: Context) {
-        viewModelScope.launch(dispatchers.io) {
-            while (isActive) {
-                kotlinx.coroutines.delay(15000L)
-                OtaEngine.checkForUpdates(context, _uiState.value.currentChannel)
+    fun checkForUpdates(context: Context, preferApiFirst: Boolean = false) {
+        viewModelScope.launch(dispatchers.main) {
+            performUpdateCheck(context.applicationContext, isBackground = false, preferApiFirst = preferApiFirst)
+        }
+    }
+
+    private suspend fun performUpdateCheck(
+        context: Context,
+        isBackground: Boolean,
+        preferApiFirst: Boolean = false
+    ) {
+        if (isCheckingInProgress) return
+        isCheckingInProgress = true
+
+        if (!isBackground && _uiState.value.updateStatus != SystemUpdateStatus.DOWNLOADING) {
+            _uiState.value = _uiState.value.copy(
+                updateStatus = SystemUpdateStatus.CHECKING,
+                lastError = null
+            )
+        }
+
+        val currentState = _uiState.value
+        val channel = currentState.currentChannel
+
+        when (
+            val result = OtaEngine.checkForUpdates(
+                context = context,
+                channel = channel,
+                customManifestUrl = currentState.customManifestUrl,
+                customRepo = currentState.customRepo,
+                preferApiFirst = preferApiFirst
+            )
+        ) {
+            is OtaEngine.CheckResult.UpdateFound -> {
+                val activeRelease = result.release
+                val existingDownloaded = _uiState.value.downloadedFilePath
+                val isAlreadyDownloaded = !existingDownloaded.isNullOrBlank() &&
+                    File(existingDownloaded).exists() &&
+                    existingDownloaded.contains("_${activeRelease.versionCode}.")
+                _uiState.value = _uiState.value.copy(
+                    updateStatus = if (isAlreadyDownloaded) SystemUpdateStatus.READY_TO_INSTALL else SystemUpdateStatus.UPDATE_AVAILABLE,
+                    latestRelease = activeRelease,
+                    installableReleases = result.installableReleases,
+                    allReleases = result.allReleases,
+                    lastError = null
+                )
+                if (!isBackground) {
+                    _userFeedback.tryEmit("New update available: ${activeRelease.version}")
+                }
+            }
+            is OtaEngine.CheckResult.UpToDate -> {
+                _uiState.value = _uiState.value.copy(
+                    updateStatus = SystemUpdateStatus.UP_TO_DATE,
+                    allReleases = result.allReleases,
+                    installableReleases = emptyList(),
+                    lastError = null
+                )
+                if (!isBackground) {
+                    _userFeedback.tryEmit("You are up to date on ${channel.displayName}")
+                }
+            }
+            is OtaEngine.CheckResult.Error -> {
+                _uiState.value = _uiState.value.copy(
+                    updateStatus = SystemUpdateStatus.ERROR,
+                    lastError = result.message
+                )
+                if (!isBackground) {
+                    _userFeedback.tryEmit(result.message)
+                }
             }
         }
+        isCheckingInProgress = false
+    }
+
+    fun selectRelease(release: UpdateRelease, context: Context) {
+        val current = _uiState.value
+        val ext = if (release.zipUrl.lowercase().endsWith(".apk")) "apk" else "zip"
+        val targetDir = context.getExternalFilesDir(null) ?: context.filesDir
+        val candidate = File(targetDir, "poweros_update_${release.versionCode}.$ext")
+        val ready = candidate.exists() && candidate.length() > 0L
+
+        _uiState.value = current.copy(
+            latestRelease = release,
+            downloadedFilePath = if (ready) candidate.absolutePath else current.downloadedFilePath,
+            updateStatus = if (ready) SystemUpdateStatus.READY_TO_INSTALL else SystemUpdateStatus.UPDATE_AVAILABLE,
+            downloadProgress = if (ready) 100 else 0
+        )
+    }
+
+    fun startReleaseDownload(context: Context, release: UpdateRelease, useForegroundService: Boolean = false) {
+        val state = _uiState.value
+        if (state.autoDownloadWifiOnly && !OtaEngine.isWifiConnected(context)) {
+            _userFeedback.tryEmit("Wi-Fi only mode is enabled. Disable it in Settings to use mobile data.")
+            return
+        }
+        if (release.zipUrl.isBlank()) {
+            _userFeedback.tryEmit("This release does not have a valid download URL.")
+            return
+        }
+        _uiState.value = state.copy(
+            latestRelease = release,
+            updateStatus = SystemUpdateStatus.DOWNLOADING,
+            downloadProgress = 0,
+            lastError = null
+        )
+        if (useForegroundService) {
+            try {
+                OtaDownloadService.startDownload(context.applicationContext, release)
+                return
+            } catch (e: Exception) {
+                Log.w(TAG, "Foreground service fallback to direct coroutine: ${e.message}")
+            }
+        }
+        viewModelScope.launch(dispatchers.io) {
+            OtaEngine.startDownload(context.applicationContext, release)
+        }
+    }
+
+    fun cancelDownload() {
+        OtaEngine.cancelDownload()
     }
 
     fun triggerDownloadOrInstall(context: Context) {
         val state = _uiState.value
-        val release = state.latestRelease
-        if (state.updateStatus == SystemUpdateStatus.UPDATE_AVAILABLE && release != null) {
-            _uiState.value = _uiState.value.copy(updateStatus = SystemUpdateStatus.DOWNLOADING)
-            OtaDownloadService.startDownload(context, release)
-        } else if (state.updateStatus == SystemUpdateStatus.READY_TO_INSTALL) {
-            _userFeedback.tryEmit("System package ready for installation")
-        } else {
-            checkForUpdates(context)
+        val release = state.latestRelease ?: return
+
+        when (state.updateStatus) {
+            SystemUpdateStatus.UPDATE_AVAILABLE, SystemUpdateStatus.ERROR -> {
+                startReleaseDownload(context, release)
+            }
+            SystemUpdateStatus.READY_TO_INSTALL -> {
+                viewModelScope.launch(dispatchers.io) {
+                    OtaEngine.executeInstall(context.applicationContext, release, state.downloadedFilePath)
+                }
+            }
+            else -> {}
+        }
+    }
+
+    fun installRelease(context: Context, release: UpdateRelease, filePath: String? = null) {
+        viewModelScope.launch(dispatchers.io) {
+            OtaEngine.executeInstall(context.applicationContext, release, filePath)
         }
     }
 
     fun restorePersistedState(context: Context) {
-        viewModelScope.launch(dispatchers.main) {
-            val cachedState = OtaStateStore.loadState(context)
-            if (cachedState.latestRelease != null && repository.isUpdateAvailable(cachedState.latestRelease, _uiState.value.versionCode)) {
-                _uiState.value = _uiState.value.copy(
-                    updateStatus = cachedState.updateStatus,
-                    currentChannel = cachedState.currentChannel,
-                    downloadProgress = cachedState.downloadProgress,
-                    downloadedFilePath = cachedState.downloadedFilePath,
-                    latestRelease = cachedState.latestRelease,
-                    announcement = cachedState.announcement ?: _uiState.value.announcement
-                )
-                OtaEngine.setReleaseChannel(cachedState.currentChannel)
-                OtaEngine.setLiveRelease(cachedState.currentChannel, cachedState.latestRelease)
-            }
+        viewModelScope.launch(dispatchers.io) {
+            val saved = OtaStateStore.loadState(context)
+            val base = repository.loadInitialCoreState(context)
+            _uiState.value = base.copy(
+                currentChannel = saved.currentChannel,
+                autoDownloadWifiOnly = saved.autoDownloadWifiOnly,
+                autoCheckEnabled = saved.autoCheckEnabled,
+                checkIntervalMinutes = saved.checkIntervalMinutes,
+                customManifestUrl = saved.customManifestUrl,
+                customRepo = saved.customRepo,
+                lastCheckedMs = saved.lastCheckedMs,
+                downloadedFilePath = saved.downloadedFilePath,
+                announcement = saved.announcement,
+                latestRelease = saved.latestRelease ?: base.latestRelease
+            )
+            OtaCheckWorker.schedulePeriodicCheck(
+                context.applicationContext,
+                intervalMinutes = saved.checkIntervalMinutes,
+                enabled = saved.autoCheckEnabled
+            )
         }
     }
 
     fun saveCurrentState(context: Context) {
-        OtaStateStore.saveState(context, _uiState.value)
-    }
-
-    fun initializeEngineCore() {
-        viewModelScope.launch(dispatchers.main) {
-            val initialState = repository.loadInitialCoreState()
-            _uiState.value = initialState
-            _events.tryEmit(AppEngineEvent.CoreInitialized(System.currentTimeMillis()))
+        viewModelScope.launch(dispatchers.io) {
+            OtaStateStore.saveState(context, _uiState.value)
         }
     }
 
-    fun checkForUpdates(context: Context) {
-        viewModelScope.launch(dispatchers.main) {
-            _uiState.value = _uiState.value.copy(updateStatus = SystemUpdateStatus.CHECKING)
-            val result = OtaEngine.checkForUpdates(context, _uiState.value.currentChannel)
-            when (result) {
-                is OtaEngine.CheckResult.UpToDate -> {
-                    val currentRelease = _uiState.value.latestRelease
-                    if (currentRelease != null && repository.isUpdateAvailable(currentRelease, _uiState.value.versionCode)) {
-                        _uiState.value = _uiState.value.copy(updateStatus = SystemUpdateStatus.UPDATE_AVAILABLE)
-                    } else {
-                        _uiState.value = _uiState.value.copy(
-                            updateStatus = SystemUpdateStatus.UP_TO_DATE,
-                            latestRelease = null
-                        )
-                        _userFeedback.tryEmit("System is up to date (${OtaEngine.CURRENT_VERSION_NAME})")
-                    }
-                }
-                is OtaEngine.CheckResult.UpdateFound -> {
-                    _uiState.value = _uiState.value.copy(
-                        updateStatus = SystemUpdateStatus.UPDATE_AVAILABLE,
-                        latestRelease = result.release
-                    )
-                    _userFeedback.tryEmit("New update available: ${result.release.version}")
-                    OtaStateStore.saveLatestRelease(context, result.release)
-                }
-                is OtaEngine.CheckResult.UpdateReady -> {
-                    _uiState.value = _uiState.value.copy(
-                        updateStatus = SystemUpdateStatus.READY_TO_INSTALL,
-                        latestRelease = result.release,
-                        downloadedFilePath = result.filePath,
-                        downloadProgress = 100
-                    )
-                    _userFeedback.tryEmit("Update ${result.release.version} downloaded & ready to install")
-                    OtaStateStore.saveLatestRelease(context, result.release)
-                }
-            }
-            saveCurrentState(context)
-        }
-    }
-
-    /**
-     * Updates display refresh rate and tunes frame budgeting dynamically.
-     * Guaranteed asynchronous calculation off the UI thread.
-     */
     fun updateDisplayMetrics(refreshRateHz: Float) {
-        viewModelScope.launch(dispatchers.main) {
-            val frameBudget = repository.calculateFrameBudget(refreshRateHz)
+        viewModelScope.launch(dispatchers.default) {
+            val budget = repository.calculateFrameBudget(refreshRateHz)
             _uiState.value = _uiState.value.copy(
                 displayRefreshRateHz = refreshRateHz,
-                targetFrameTimeBudgetMs = frameBudget
+                targetFrameTimeBudgetMs = budget
             )
-            _events.tryEmit(AppEngineEvent.DisplayRefreshRateUpdated(refreshRateHz, frameBudget))
         }
     }
 
     fun updateLifecycleState(stateName: String) {
         _uiState.value = _uiState.value.copy(lifecycleStateDescription = stateName)
-        _events.tryEmit(AppEngineEvent.LifecycleUpdated(stateName))
     }
 
-    fun openDialog(type: DialogType) {
-        _uiState.value = _uiState.value.copy(activeDialog = type)
+    fun switchReleaseChannel(channel: ReleaseChannel, context: Context) {
+        OtaStateStore.saveChannel(context, channel)
+        val all = _uiState.value.allReleases
+        val installable = all
+            .filter { it.channel.equals(channel.tag, ignoreCase = true) }
+            .filter { it.versionCode > _uiState.value.versionCode && !it.freeze }
+            .sortedByDescending { it.versionCode }
+        _uiState.value = _uiState.value.copy(
+            currentChannel = channel,
+            installableReleases = installable,
+            latestRelease = installable.firstOrNull()
+        )
+        checkForUpdates(context)
+    }
+
+    fun updateSettings(wifiOnly: Boolean, intervalMinutes: Int, autoCheckEnabled: Boolean = true, context: Context? = null) {
+        _uiState.value = _uiState.value.copy(
+            autoDownloadWifiOnly = wifiOnly,
+            checkIntervalMinutes = intervalMinutes,
+            autoCheckEnabled = autoCheckEnabled
+        )
+        if (context != null) {
+            OtaStateStore.saveState(context, _uiState.value)
+            OtaCheckWorker.schedulePeriodicCheck(context.applicationContext, intervalMinutes, autoCheckEnabled)
+        }
+    }
+
+    fun updateManifestOverrides(repo: String, manifestUrl: String, context: Context) {
+        val cleanRepo = repo.trim().ifBlank { OtaEngine.DEFAULT_REPO_FULL }
+        val cleanUrl = manifestUrl.trim()
+        OtaStateStore.saveManifestOverrides(context, cleanRepo, cleanUrl)
+        _uiState.value = _uiState.value.copy(
+            customRepo = cleanRepo,
+            customManifestUrl = cleanUrl
+        )
+        checkForUpdates(context)
+    }
+
+    fun clearDownloadedPackage(context: Context) {
+        val path = _uiState.value.downloadedFilePath
+        if (!path.isNullOrBlank()) {
+            try { File(path).delete() } catch (_: Exception) {}
+        }
+        _uiState.value = _uiState.value.copy(
+            downloadedFilePath = null,
+            downloadProgress = 0,
+            updateStatus = if (_uiState.value.installableReleases.isNotEmpty()) {
+                SystemUpdateStatus.UPDATE_AVAILABLE
+            } else {
+                SystemUpdateStatus.UP_TO_DATE
+            }
+        )
+        OtaEngine.setDownloadedFile(null)
+        _userFeedback.tryEmit("Cleared cached update package")
+    }
+
+    fun onBetaSectionClicked() {
+        _uiState.value = _uiState.value.copy(activeDialog = DialogType.BETA_SECTION)
+    }
+
+    fun onNotificationsClicked() {
+        _uiState.value = _uiState.value.copy(activeDialog = DialogType.NOTIFICATIONS)
+    }
+
+    fun onPrivacyLegalClicked() {
+        _uiState.value = _uiState.value.copy(activeDialog = DialogType.PRIVACY_LEGAL)
+    }
+
+    fun onSettingsClicked() {
+        _uiState.value = _uiState.value.copy(activeDialog = DialogType.SETTINGS)
     }
 
     fun dismissDialog() {
         _uiState.value = _uiState.value.copy(activeDialog = null)
     }
 
-    fun switchReleaseChannel(channel: ReleaseChannel, context: Context) {
-        OtaEngine.setReleaseChannel(channel)
-        _uiState.value = _uiState.value.copy(currentChannel = channel)
-        _userFeedback.tryEmit("Switched to ${channel.displayName}")
-        checkForUpdates(context)
-    }
-
-    fun updateSettings(wifiOnly: Boolean, intervalMinutes: Int) {
-        _uiState.value = _uiState.value.copy(
-            autoDownloadWifiOnly = wifiOnly,
-            checkIntervalMinutes = intervalMinutes
-        )
-        _userFeedback.tryEmit("Settings saved: Check every ${intervalMinutes}m")
-    }
-
-    // Dropdown Menu Option Handlers (Strict Vertical Order)
-    fun onBetaSectionClicked() {
-        openDialog(DialogType.BETA_SECTION)
-    }
-
-    fun onNotificationsClicked() {
-        openDialog(DialogType.NOTIFICATIONS)
-    }
-
-    fun onPrivacyLegalClicked() {
-        openDialog(DialogType.PRIVACY_LEGAL)
-    }
-
-    fun onSettingsClicked() {
-        openDialog(DialogType.SETTINGS)
+    override fun onCleared() {
+        super.onCleared()
+        realtimePollingJob?.cancel()
     }
 }

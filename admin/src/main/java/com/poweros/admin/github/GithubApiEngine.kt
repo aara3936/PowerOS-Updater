@@ -1,19 +1,20 @@
 package com.poweros.admin.github
 
-import android.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.ByteString.Companion.decodeBase64
+import okio.ByteString.Companion.encodeUtf8
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 /**
  * Native GitHub REST API Pipeline for Power OS Admin Console.
  * Directly publishes releases, tags, and announcements to the remote repository.
- * Zero-leak asynchronous operations on Dispatchers.IO.
  */
 object GithubApiEngine {
 
@@ -48,13 +49,14 @@ object GithubApiEngine {
 
     suspend fun getRemoteManifest(repo: String, token: String?): ManifestContent? = withContext(Dispatchers.IO) {
         try {
-            val url = "$GITHUB_API_BASE/$repo/contents/updater.json?ref=main"
+            val url = "$GITHUB_API_BASE/$repo/contents/updater.json?ref=main&t=${System.currentTimeMillis()}"
             val reqBuilder = Request.Builder()
                 .url(url)
                 .header("Accept", "application/vnd.github.v3+json")
 
             if (!token.isNullOrBlank()) {
-                reqBuilder.header("Authorization", "Bearer $token")
+                val auth = if (token.startsWith("github_pat_")) "Bearer $token" else "token $token"
+                reqBuilder.header("Authorization", auth)
             }
 
             httpClient.newCall(reqBuilder.build()).execute().use { response ->
@@ -64,7 +66,7 @@ object GithubApiEngine {
                 val sha = json.optString("sha", "")
                 val base64Content = json.optString("content", "").replace("\n", "").replace("\r", "")
                 val decodedString = if (base64Content.isNotEmpty()) {
-                    String(Base64.decode(base64Content, Base64.DEFAULT), Charsets.UTF_8)
+                    base64Content.decodeBase64()?.utf8() ?: "{}"
                 } else {
                     "{}"
                 }
@@ -88,7 +90,7 @@ object GithubApiEngine {
         if (token.isNullOrBlank()) {
             return@withContext PushResult.Failure(
                 statusCode = 401,
-                errorMessage = "GitHub Personal Access Token (PAT) not configured. Fallback to local fleet broadcast.",
+                errorMessage = "GitHub Personal Access Token (PAT) not configured.",
                 isAuthIssue = true
             )
         }
@@ -97,13 +99,13 @@ object GithubApiEngine {
             val current = getRemoteManifest(repo, token)
             val currentSha = current?.sha.orEmpty()
             val targetJson = current?.jsonObject ?: JSONObject().apply {
+                put("releases", JSONArray())
                 put("announcement", JSONObject())
-                put("channels", JSONObject())
             }
 
             transform(targetJson)
-            val updatedJsonString = targetJson.toString(2)
-            val base64Encoded = Base64.encodeToString(updatedJsonString.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+            val updatedJsonString = targetJson.toString(2).replace("\\/", "/")
+            val base64Encoded = updatedJsonString.encodeUtf8().base64()
 
             val payload = JSONObject().apply {
                 put("message", commitMessage)

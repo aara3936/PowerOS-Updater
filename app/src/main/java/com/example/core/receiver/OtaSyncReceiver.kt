@@ -13,9 +13,8 @@ import com.example.core.persistence.OtaStateStore
 import org.json.JSONObject
 
 /**
- * Real-Time Sync Receiver connecting OTA_Admin publishing with OTA_Updater.
- * Captures broadcast dispatches from OTA_Admin and immediately applies
- * remote announcements and release payloads without restarting the app.
+ * Real-Time Sync Receiver connecting Power OS Admin publishing with Power OS Updater.
+ * Immediately applies broadcast announcements and release updates without waiting for polling.
  */
 class OtaSyncReceiver : BroadcastReceiver() {
 
@@ -25,7 +24,7 @@ class OtaSyncReceiver : BroadcastReceiver() {
         const val EXTRA_PAYLOAD_JSON = "extra_payload_json"
         const val TYPE_ANNOUNCEMENT = "ANNOUNCEMENT"
         const val TYPE_RELEASE = "RELEASE"
-        private const val TAG = "OtaSyncReceiver"
+        private const val TAG = "[OTA_CRITICAL_LOG]"
     }
 
     override fun onReceive(context: Context, intent: Intent) {
@@ -37,39 +36,49 @@ class OtaSyncReceiver : BroadcastReceiver() {
         try {
             when (type.uppercase()) {
                 TYPE_ANNOUNCEMENT -> {
+                    val jsonObj = if (jsonPayload.isNotBlank()) JSONObject(jsonPayload) else JSONObject()
                     val title = intent.getStringExtra("extra_title")
-                        ?: JSONObject(jsonPayload).optString("title", "Fleet Update")
+                        ?: jsonObj.optString("title", "Fleet Update")
                     val message = intent.getStringExtra("extra_message")
-                        ?: JSONObject(jsonPayload).optString("message", "")
+                        ?: jsonObj.optString("message", "")
                     val date = intent.getStringExtra("extra_date")
-                        ?: JSONObject(jsonPayload).optString("timestamp", "Just now")
+                        ?: jsonObj.optString("date", jsonObj.optString("timestamp", "Just now"))
 
                     val announcement = SystemAnnouncement(title = title, date = date, message = message)
                     OtaEngine.setLiveAnnouncement(announcement)
                     OtaStateStore.saveAnnouncement(context, announcement)
-                    // Logging stripped for production
+                    Log.i(TAG, "SyncReceiver processed announcement: ${announcement.title}")
                 }
 
                 TYPE_RELEASE -> {
                     val jsonObj = if (jsonPayload.isNotBlank()) JSONObject(jsonPayload) else JSONObject()
                     val channelStr = intent.getStringExtra("extra_channel")
-                        ?: jsonObj.optString("channel", "beta")
+                        ?: jsonObj.optString("channel", "stable")
                     val version = intent.getStringExtra("extra_version")
-                        ?: jsonObj.optString("version", "2.2.0-RELEASE")
+                        ?: jsonObj.optString("version", "")
                     val versionCode = intent.getIntExtra("extra_code", 0).let {
-                        if (it != 0) it else jsonObj.optInt("versionCode", 220)
+                        if (it != 0) it else jsonObj.optInt("versionCode", 0)
                     }
-                    val zipUrl = intent.getStringExtra("extra_zip_url")
-                        ?: jsonObj.optString("zipUrl", "")
+                    val zipUrl = (intent.getStringExtra("extra_zip_url")
+                        ?: intent.getStringExtra("extra_download_url")
+                        ?: jsonObj.optString("downloadUrl", jsonObj.optString("zipUrl", "")))
+                        .replace("\\/", "/")
                     val sha256 = intent.getStringExtra("extra_sha256")
                         ?: jsonObj.optString("sha256", "")
                     val changelog = intent.getStringExtra("extra_changelog")
-                        ?: jsonObj.optString("changelog", "Automated deployment from Power OS Admin Console")
+                        ?: jsonObj.optString("changelog", "")
                     val releaseDate = intent.getStringExtra("extra_date")
-                        ?: jsonObj.optString("deployedAt", "2026-09-15")
+                        ?: jsonObj.optString("releaseDate", jsonObj.optString("deployedAt", ""))
+                    val size = intent.getStringExtra("extra_size")
+                        ?: jsonObj.optString("size", "")
+                    val freeze = if (intent.hasExtra("extra_freeze")) {
+                        intent.getBooleanExtra("extra_freeze", false)
+                    } else {
+                        jsonObj.optBoolean("freeze", false)
+                    }
 
-                    val channel = if (channelStr.equals("stable", ignoreCase = true)) {
-                        ReleaseChannel.STABLE
+                    val channel = if (channelStr.equals("beta", ignoreCase = true)) {
+                        ReleaseChannel.BETA
                     } else {
                         ReleaseChannel.STABLE
                     }
@@ -78,25 +87,26 @@ class OtaSyncReceiver : BroadcastReceiver() {
                         version = version,
                         versionCode = versionCode,
                         releaseDate = releaseDate,
-                        size = "25 MB",
+                        size = size,
                         zipUrl = zipUrl,
                         changelog = changelog,
-                        sha256 = sha256
+                        channel = channel.tag,
+                        sha256 = sha256,
+                        freeze = freeze
                     )
 
                     OtaEngine.setLiveRelease(channel, release)
-                    if (versionCode > OtaEngine.CURRENT_VERSION_CODE) {
+                    if (versionCode > OtaEngine.CURRENT_VERSION_CODE && !freeze) {
                         OtaEngine.setStatus(SystemUpdateStatus.UPDATE_AVAILABLE)
-                    } else if (versionCode < OtaEngine.CURRENT_VERSION_CODE || changelog.contains("ROLLBACK")) {
+                    } else if (versionCode <= OtaEngine.CURRENT_VERSION_CODE || freeze || changelog.contains("ROLLBACK")) {
                         OtaEngine.setStatus(SystemUpdateStatus.UP_TO_DATE)
-                        java.io.File(context.filesDir, "updates").deleteRecursively()
                     }
                     OtaStateStore.saveLatestRelease(context, release)
-                    // Logging stripped for production
+                    Log.i(TAG, "SyncReceiver processed release: ${release.version} ($versionCode, freeze=$freeze)")
                 }
             }
         } catch (e: Exception) {
-            // Error logs stripped for production
+            Log.e(TAG, "SyncReceiver exception: ${e.message}", e)
         }
     }
 }

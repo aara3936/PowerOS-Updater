@@ -13,10 +13,8 @@ import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.core.engine.OtaEngine
-import com.example.core.model.ReleaseChannel
 import com.example.core.model.SystemUpdateStatus
 import com.example.core.model.UpdateRelease
-import com.example.core.persistence.OtaStateStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -73,14 +71,14 @@ class OtaDownloadService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_START_DOWNLOAD) {
-            val version = intent.getStringExtra(EXTRA_VERSION) ?: "2.2.0-RELEASE"
-            val versionCode = intent.getIntExtra(EXTRA_VERSION_CODE, 220)
-            val zipUrl = intent.getStringExtra(EXTRA_ZIP_URL) ?: ""
-            val releaseDate = intent.getStringExtra(EXTRA_RELEASE_DATE) ?: ""
-            val size = intent.getStringExtra(EXTRA_SIZE) ?: ""
-            val changelog = intent.getStringExtra(EXTRA_CHANGELOG) ?: ""
-            val channelTag = intent.getStringExtra(EXTRA_CHANNEL) ?: "beta"
-            val sha256 = intent.getStringExtra(EXTRA_SHA256) ?: ""
+            val version = intent.getStringExtra(EXTRA_VERSION).orEmpty()
+            val versionCode = intent.getIntExtra(EXTRA_VERSION_CODE, 0)
+            val zipUrl = intent.getStringExtra(EXTRA_ZIP_URL).orEmpty()
+            val releaseDate = intent.getStringExtra(EXTRA_RELEASE_DATE).orEmpty()
+            val size = intent.getStringExtra(EXTRA_SIZE).orEmpty()
+            val changelog = intent.getStringExtra(EXTRA_CHANGELOG).orEmpty()
+            val channelTag = intent.getStringExtra(EXTRA_CHANNEL).orEmpty().ifBlank { "stable" }
+            val sha256 = intent.getStringExtra(EXTRA_SHA256).orEmpty()
 
             val release = UpdateRelease(
                 version = version,
@@ -96,7 +94,6 @@ class OtaDownloadService : Service() {
             startForeground(NOTIFICATION_ID, buildProgressNotification(version, 0))
 
             serviceScope.launch {
-                // Monitor live download progress
                 launch {
                     OtaEngine.downloadProgressFlow.collectLatest { progress ->
                         notificationManager.notify(
@@ -106,13 +103,14 @@ class OtaDownloadService : Service() {
                     }
                 }
 
-                val resultPath = OtaEngine.downloadUpdatePackage(applicationContext, release)
-                if (resultPath != null) {
+                OtaEngine.startDownload(applicationContext, release)
+
+                if (OtaEngine.statusFlow.value == SystemUpdateStatus.READY_TO_INSTALL) {
                     notificationManager.notify(
                         NOTIFICATION_ID,
                         buildCompleteNotification(version)
                     )
-                } else {
+                } else if (OtaEngine.statusFlow.value == SystemUpdateStatus.ERROR) {
                     notificationManager.notify(
                         NOTIFICATION_ID,
                         buildErrorNotification(version)

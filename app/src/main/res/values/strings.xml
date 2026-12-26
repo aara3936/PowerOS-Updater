@@ -15,4 +15,5 @@
     <string name="status_checking">Checking for Updates…</string>
     <string name="status_update_available">New Update Available</string>
     <string name="status_ready_to_install">Ready to Install</string>
+    <string name="status_error">Update Check Failed</string>
 </resources>

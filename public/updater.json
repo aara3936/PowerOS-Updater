@@ -1,0 +1,29 @@
+{
+  "releases": [
+    {
+      "channel": "stable",
+      "version": "4.4.0",
+      "versionCode": 440,
+      "releaseDate": "2026-09-21",
+      "size": "28 MB",
+      "downloadUrl": "https://github.com/aara3936/PowerOS-Updater/releases/download/v4.4.0/PowerOS_v4.4.0.zip",
+      "sha256": "4b5d84c6c9a3bfd3f66904c102a99d08e1ec26a8d6e32d66023cf878bb28a011",
+      "changelog": "Power OS 4.4.0 Stable Release:\n• Official Stable Channel Release\n• Optimized OTA engine with automatic download resume\n• Background verification and delta patching\n• Stability and security fixes"
+    },
+    {
+      "channel": "beta",
+      "version": "4.5.0-BETA",
+      "versionCode": 450,
+      "releaseDate": "2026-09-29",
+      "size": "29 MB",
+      "downloadUrl": "https://github.com/aara3936/PowerOS-Updater/releases/download/v4.5.0-BETA/PowerOS_v4.5.0-BETA.zip",
+      "sha256": "a69f78326a1112b4e2f893f41ff72d0012bc0b9856f74a0c8411d3311f92e859",
+      "changelog": "Power OS 4.5.0-BETA Release:\n• Beta preview of the next-generation Power OS kernel\n• Upgraded SHA256 integrity verification\n• Fleet security enhancements and memory improvements\n• Early access features for testers"
+    }
+  ],
+  "announcement": {
+    "title": "Power OS Fleet Update",
+    "date": "2026-09-29",
+    "message": "Power OS 4.4.0 Stable is now rolling out. Beta testers can preview version 4.5.0-BETA with updated security and performance improvements."
+  }
+}

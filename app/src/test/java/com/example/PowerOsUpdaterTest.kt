@@ -260,4 +260,39 @@ class PowerOsUpdaterTest {
         assertEquals("2.45 MB/s", state.downloadSpeedText)
         assertEquals("18s", state.downloadEtaText)
     }
+
+    @Test
+    fun testVersionComparatorFunctions() {
+        val comparator = com.example.updater.VersionComparator
+
+        // 1. compareVersions
+        assertTrue(comparator.compareVersions(440, 450))
+        org.junit.Assert.assertFalse(comparator.compareVersions(440, 440))
+        org.junit.Assert.assertFalse(comparator.compareVersions(450, 440))
+
+        // 2. parseVersionCode
+        assertEquals(440, comparator.parseVersionCode("4.4.0"))
+        assertEquals(450, comparator.parseVersionCode("4.5.0-BETA"))
+        assertEquals(440, comparator.parseVersionCode("v4.4.0"))
+        assertEquals(460, comparator.parseVersionCode("4.6.0"))
+
+        // 3. filterReleasesByChannel
+        val releases = listOf(
+            com.example.updater.Release(channel = "stable", version = "v4.4.0", versionCode = 440),
+            com.example.updater.Release(channel = "beta", version = "v4.5.0-BETA", versionCode = 450),
+            com.example.updater.Release(channel = "stable", version = "v4.3.0", versionCode = 430)
+        )
+        val stableOnly = comparator.filterReleasesByChannel(releases, "stable")
+        assertEquals(2, stableOnly.size)
+        assertTrue(stableOnly.all { it.channel == "stable" })
+
+        val betaOnly = comparator.filterReleasesByChannel(releases, "beta")
+        assertEquals(1, betaOnly.size)
+        assertEquals("v4.5.0-BETA", betaOnly.first().version)
+
+        // 4. getNewestRelease
+        val newest = comparator.getNewestRelease(stableOnly)
+        assertEquals("v4.4.0", newest.version)
+        assertEquals(440, newest.versionCode)
+    }
 }
